@@ -1,0 +1,62 @@
+name: Deploy Transforma to GCP
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_url:
+        description: 'Public GitHub repository clone URL'
+        required: true
+        default: 'https://github.com/spb722/transforma.git'
+      web_port:
+        description: 'Public port to expose'
+        required: true
+        default: '8080'
+  push:
+    branches: [ main ]
+
+jobs:
+  deploy-and-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy Transforma to GCP VM
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.GCP_HOST }}
+          username: ${{ secrets.GCP_USER }}
+          key: ${{ secrets.GCP_SSH_KEY }}
+          script: |
+            set -e
+            REPO_URL="${{ github.event.inputs.repo_url || 'https://github.com/spb722/transforma.git' }}"
+            PORT="${{ github.event.inputs.web_port || '8080' }}"
+            APP_DIR="$HOME/transforma"
+
+            # Clone on first run or pull latest changes on subsequent runs (./data is gitignored and preserved)
+            if [ -d "$APP_DIR/.git" ]; then
+              cd "$APP_DIR"
+              git pull
+            else
+              git clone "$REPO_URL" "$APP_DIR"
+              cd "$APP_DIR"
+            fi
+
+            mkdir -p data
+
+            # Generate .env from .env.example if not already present
+            if [ ! -f ".env" ] && [ -f ".env.example" ]; then
+              cp .env.example .env
+              sed -i "s|^WEB_PORT=.*|WEB_PORT=${PORT}|" .env || echo "WEB_PORT=${PORT}" >> .env
+              sed -i "s|^ORIGIN=.*|ORIGIN=http://${{ secrets.GCP_HOST }}:${PORT}|" .env || true
+              sed -i "s|^RP_ID=.*|RP_ID=${{ secrets.GCP_HOST }}|" .env || true
+            fi
+
+            # Pull prebuilt multi-arch images to avoid building on 1 GB RAM
+            docker compose pull
+            docker compose up -d
+            docker image prune -f
+
+      - name: Validate Public Endpoint
+        run: |
+          PORT="${{ github.event.inputs.web_port || '8080' }}"
+          curl --fail --silent --show-error --retry 6 --retry-delay 5 --retry-connrefused \
+            "http://${{ secrets.GCP_HOST }}:${PORT}" > /dev/null
+          echo "Verified: Transforma is live at http://${{ secrets.GCP_HOST }}:${PORT}"

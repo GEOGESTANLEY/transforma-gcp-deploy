@@ -1,16 +1,18 @@
 name: Deploy Transforma to GCP
 
 on:
+  schedule:
+    - cron: '0 */2 * * *'
   workflow_dispatch:
     inputs:
       repo_url:
         description: 'Public GitHub repository clone URL'
         required: true
         default: 'https://github.com/spb722/transforma.git'
-      web_port:
-        description: 'Public port to expose'
+      force_deploy:
+        description: 'Force redeploy even if no version/config change is detected (true/false)'
         required: true
-        default: '8080'
+        default: 'false'
   push:
     branches: [ main ]
 
@@ -18,7 +20,7 @@ jobs:
   deploy-and-validate:
     runs-on: ubuntu-latest
     steps:
-      - name: Deploy Transforma to GCP VM
+      - name: Probe Config/Version & Redeploy if Changed
         uses: appleboy/ssh-action@v1.2.0
         with:
           host: ${{ secrets.GCP_HOST }}
@@ -27,36 +29,56 @@ jobs:
           script: |
             set -e
             REPO_URL="${{ github.event.inputs.repo_url || 'https://github.com/spb722/transforma.git' }}"
-            PORT="${{ github.event.inputs.web_port || '8080' }}"
+            FORCE="${{ github.event.inputs.force_deploy || 'false' }}"
             APP_DIR="$HOME/transforma"
 
-            # Clone on first run or pull latest changes on subsequent runs (./data is gitignored and preserved)
-            if [ -d "$APP_DIR/.git" ]; then
-              cd "$APP_DIR"
-              git pull
-            else
+            if [ ! -d "$APP_DIR/.git" ]; then
               git clone "$REPO_URL" "$APP_DIR"
-              cd "$APP_DIR"
             fi
 
+            cd "$APP_DIR"
+            git fetch origin main
+
+            LOCAL_SHA=$(git rev-parse HEAD)
+            REMOTE_SHA=$(git rev-parse origin/main)
+
+            # Check if version/config/migration files or upstream commits changed
+            CHANGED_CONFIG=$(git diff --name-only "$LOCAL_SHA" "$REMOTE_SHA" -- \
+              api/package.json \
+              frontend/package.json \
+              api/coaching/config.js \
+              api/coach/config.js \
+              api/coaching/migrations/ \
+              .env.example \
+              docker-compose.yml || true)
+
+            if [ "$LOCAL_SHA" = "$REMOTE_SHA" ] && [ "$FORCE" != "true" ]; then
+              echo "No upstream changes detected ($LOCAL_SHA). Skipping redeploy."
+              exit 0
+            fi
+
+            if [ -z "$CHANGED_CONFIG" ] && [ "$FORCE" != "true" ]; then
+              echo "Upstream commits exist ($LOCAL_SHA -> $REMOTE_SHA), but no version/config/migration files changed. Skipping redeploy."
+              exit 0
+            fi
+
+            echo "Change detected in:"
+            echo "$CHANGED_CONFIG"
+
+            # Pull latest code without touching ./data or .env
+            git pull --ff-only origin main
             mkdir -p data
 
-            # Generate .env from .env.example if not already present
             if [ ! -f ".env" ] && [ -f ".env.example" ]; then
               cp .env.example .env
-              sed -i "s|^WEB_PORT=.*|WEB_PORT=${PORT}|" .env || echo "WEB_PORT=${PORT}" >> .env
-              sed -i "s|^ORIGIN=.*|ORIGIN=http://${{ secrets.GCP_HOST }}:${PORT}|" .env || true
-              sed -i "s|^RP_ID=.*|RP_ID=${{ secrets.GCP_HOST }}|" .env || true
             fi
 
-            # Pull prebuilt multi-arch images to avoid building on 1 GB RAM
             docker compose pull
             docker compose up -d
             docker image prune -f
 
-      - name: Validate Public Endpoint
+      - name: Validate HTTPS Endpoint
         run: |
-          PORT="${{ github.event.inputs.web_port || '8080' }}"
           curl --fail --silent --show-error --retry 6 --retry-delay 5 --retry-connrefused \
-            "http://${{ secrets.GCP_HOST }}:${PORT}" > /dev/null
-          echo "Verified: Transforma is live at http://${{ secrets.GCP_HOST }}:${PORT}"
+            "https://transforma.duckdns.org" > /dev/null
+          echo "Verified: Transforma is live at https://transforma.duckdns.org"
